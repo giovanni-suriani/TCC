@@ -1,0 +1,7 @@
+[
+  "method BubbleSort(arr: array<int>)\n  requires arr != null\n  ensures forall i, j :: 0 <= i < j < arr.Length ==> arr[i] <= arr[j]\n  ensures multiset(arr[..]) == multiset(old(arr[..]))\n  modifies arr",
+  "method BinarySearch(arr: array<int>, key: int) returns (index: int)\n  requires arr != null\n  requires forall i, j :: 0 <= i < j < arr.Length ==> arr[i] <= arr[j]\n  ensures index == -1 || (0 <= index < arr.Length && arr[index] == key)\n  ensures index >= 0 || (forall i :: 0 <= i < arr.Length ==> arr[i] != key)",
+  "method ReverseArray(arr: array<int>) returns (rev: array<int>)\n  requires arr != null\n  ensures fresh(rev)\n  ensures rev.Length == arr.Length\n  ensures forall i :: 0 <= i < arr.Length ==> rev[i] == arr[arr.Length - 1 - i]",
+  "method FindMax(arr: array<int>) returns (max: int)\n  requires arr != null && arr.Length > 0\n  ensures forall i :: 0 <= i < arr.Length ==> arr[i] <= max\n  ensures exists i :: 0 <= i < arr.Length && arr[i] == max",
+  "method CountOccurrences(arr: array<int>, key: int) returns (count: int)\n  requires arr != null\n  ensures count == |set i | 0 <= i < arr.Length && arr[i] == key|"
+]

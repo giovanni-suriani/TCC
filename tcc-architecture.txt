@@ -1,0 +1,747 @@
+================================================================================
+TCC — VERIFICAÇÃO FORMAL DE SOFTWARE COM AGENTES LLM
+Extensão do Prover Agent para o Domínio de Verificação de Software
+================================================================================
+
+Baseado em: "Future work includes extending our framework to other domains,
+such as software verification" — Prover Agent (arXiv:2506.19923)
+
+--------------------------------------------------------------------------------
+
+1. QUESTÃO DE PESQUISA E CONTRIBUIÇÃO
+======================================
+
+O Prover Agent demonstrou que a estratégia de orquestração multi-LLM com
+geração recursiva de lemas funciona excepcionalmente bem para prova de
+teoremas matemáticos em Lean 4. Este TCC investiga se esse mesmo padrão
+arquitetural pode ser transferido para verificação formal de software.
+
+Questão de Pesquisa:
+  A estratégia de geração de lemas auxiliares do Prover Agent, quando adaptada
+  ao domínio de verificação de software com Dafny, produz ganhos comparáveis
+  aos observados em prova matemática formal?
+
+Contribuições esperadas:
+  1. Adaptação da arquitetura do Prover Agent para Dafny
+  2. Runners nativos para APIs comerciais (Claude, GPT-4o, Gemini)
+  3. Avaliação quantitativa em benchmarks de verificação de software
+  4. Estudo comparativo: agente multi-LLM vs. chamada única de LLM
+
+Escolha do alvo de verificação — Dafny:
+  Dafny é um assistente de provas da Microsoft Research projetado especialmente
+  para verificação de software. Ele suporta:
+  - Pré/pós-condições de métodos (requires/ensures)
+  - Invariantes de laço (invariant)
+  - Lemas auxiliares (lemma)
+  - Verificação automática via Z3 (SMT solver)
+  - Mensagens de erro estruturadas e parsáveis
+  É a escolha natural por ser análogo ao Lean 4 no domínio de software.
+
+
+2. MAPEAMENTO ARQUITETURAL: PROVER AGENT → TCC
+================================================
+
+  Prover Agent (Matemática)          Este TCC (Software)
+  ─────────────────────────────────  ──────────────────────────────────────
+  Teorema matemático                 Assinatura de método Dafny + spec
+  Prova Lean 4                       Corpo do método + invariantes Dafny
+  Lean 4 / lake build                Dafny CLI / dafny verify
+  DeepSeek-R1 (raciocínio)           Claude (raciocínio sobre código)
+  Goedel-Prover (formalização)       GPT-4o (geração de código Dafny)
+  Goedel-Formalizer (lemas → Lean)   Gemini (formalização de lemas → Dafny)
+  Lemas matemáticos auxiliares       Lemas/predicados Dafny auxiliares
+  Invariante de loop (Lean)          Invariante de loop (Dafny)
+  LiteLLM proxy + vLLM               APIs diretas (Anthropic/OpenAI/Google)
+  lean_workspace/                    dafny_workspace/
+
+
+3. ESTRUTURA DO PROJETO
+========================
+
+software-verifier-agent/
+├── verifier_agent/                  Pacote Python principal
+│   ├── __init__.py
+│   ├── _config.py                   VerificationTaskConfig (estende TaskConfig)
+│   ├── _prompts.py                  Templates de prompt para verificação de software
+│   ├── utils.py                     Parsing de Dafny, extração de erros, utilitários
+│   │
+│   ├── dafny/                       Camada de integração com Dafny (análogo a lean/)
+│   │   ├── _base.py                 DafnyOutputBase, DafnyError (análogo a LeanOutputBase)
+│   │   ├── _engine.py               verify_program() — dispatcher de backends
+│   │   └── dafny.py                 DafnyVerifier: subprocess `dafny verify`
+│   │
+│   ├── pipelines/                   Estágios do fluxo de trabalho
+│   │   ├── _ctx.py                  VerificationContext (análogo a ProofContext)
+│   │   ├── _entry.py                Decorador @entry_point (reutilizado)
+│   │   ├── annotation.py            Geração e correção de anotações Dafny
+│   │   ├── invariant_generation.py  Geração de lemas/invariantes (análogo a lemma_generation)
+│   │   ├── integration.py           Integração de lemas na verificação principal
+│   │   └── whole_process.py         verify_with_lemmas() — orquestrador principal
+│   │
+│   └── runner/                      Backends de LLM
+│       ├── _base.py                 BaseRunner (reutilizado do Prover Agent)
+│       ├── _register.py             Registro de runners
+│       ├── unified.py               UnifiedRunner (reutilizado)
+│       ├── claude_api.py            Runner para API Anthropic (Claude)
+│       ├── openai_api.py            Runner para API OpenAI (GPT-4o)
+│       └── gemini_api.py            Runner para API Google (Gemini)
+│
+├── configs/
+│   ├── three_models.py              Config principal: Claude+GPT-4o+Gemini
+│   ├── claude_only.py               Ablação: apenas Claude
+│   ├── gpt4o_only.py                Ablação: apenas GPT-4o
+│   └── gemini_only.py               Ablação: apenas Gemini
+│
+├── dafny_workspace/                 Projeto Dafny (análogo a lean_workspace/)
+│   └── .dafny                       Configuração do Dafny
+│
+├── benchmark/
+│   ├── dafnybench/                  DafnyBench (Microsoft Research)
+│   ├── custom/                      Dataset customizado
+│   └── prepare_benchmark.py         Download e preparação dos dados
+│
+├── dispatch_benchmark.py            Execução paralela (adaptado de Prover Agent)
+├── run_benchmark.sh                 Automação completa
+└── pyproject.toml                   Dependências
+
+
+4. CAMADA DE RUNNERS LLM (verifier_agent/runner/)
+===================================================
+
+Esta é a principal modificação de infraestrutura em relação ao Prover Agent:
+substitui os servidores vLLM locais por chamadas diretas a APIs comerciais.
+
+4.1 BaseRunner (reutilizado de prover_agent/runner/_base.py)
+─────────────────────────────────────────────────────────────
+O loop de retry/resume não muda. Todo runner herda:
+  run(task_cfg, prompt, log_dir, log_file, ...) → str | None
+    1. Verifica arquivo de resume em disco
+    2. Para cada tentativa até max_attempts:
+       a. Chama _generate_output()
+       b. Extrai saída (código/texto)
+       c. Valida required_contents / forbidden_strings
+       d. Salva e retorna se válido
+    3. Retorna None se todas tentativas falharem
+
+4.2 ClaudeApiRunner (NOVO — verifier_agent/runner/claude_api.py)
+─────────────────────────────────────────────────────────────────
+Usa o SDK oficial da Anthropic:
+  pip install anthropic
+
+  class ClaudeApiRunner(BaseRunner):
+      def __init__(self, api_key: str | None = None):
+          self._client = anthropic.Anthropic(api_key=api_key)
+
+      def _generate_output(self, task_cfg, prompt) -> str | None:
+          response = self._client.messages.create(
+              model=task_cfg.model,      # "claude-opus-4-5", "claude-sonnet-4-5"
+              max_tokens=task_cfg.max_tokens,
+              messages=task_cfg.messages(prompt),
+          )
+          return response.content[0].text
+
+  Uso: Estágio de raciocínio informal (análogo ao DeepSeek-R1)
+       Geração de invariantes/lemas auxiliares (análogo ao DeepSeek-R1)
+
+4.3 OpenAIApiRunner (adaptado de prover_agent/runner/openai_api.py)
+────────────────────────────────────────────────────────────────────
+Usa o SDK openai (já presente no Prover Agent).
+Modificação: remover dependência do LiteLLM proxy local,
+usar base_url=None para apontar diretamente à API da OpenAI.
+
+  Uso: Geração de código Dafny formal (análogo ao Goedel-Prover)
+       Correção de erros de verificação
+
+4.4 GeminiApiRunner (NOVO — verifier_agent/runner/gemini_api.py)
+─────────────────────────────────────────────────────────────────
+Usa o SDK oficial do Google:
+  pip install google-generativeai
+
+  class GeminiApiRunner(BaseRunner):
+      def __init__(self, api_key: str | None = None):
+          genai.configure(api_key=api_key)
+          self._models: dict[str, genai.GenerativeModel] = {}
+
+      def _generate_output(self, task_cfg, prompt) -> str | None:
+          model = self._models.setdefault(
+              task_cfg.model,
+              genai.GenerativeModel(task_cfg.model)  # "gemini-2.0-flash", "gemini-pro"
+          )
+          response = model.generate_content(prompt)
+          return response.text
+
+  Uso: Formalização de lemas para Dafny (análogo ao Goedel-Formalizer)
+       Comparativo experimental
+
+4.5 UnifiedRunner (adaptado de prover_agent/runner/unified.py)
+────────────────────────────────────────────────────────────────
+Mantém a mesma lógica de despacho. Novos runner_types registrados:
+  "claude_api"  → ClaudeApiRunner
+  "openai_api"  → OpenAIApiRunner  (já existia)
+  "gemini_api"  → GeminiApiRunner
+
+Configuração de API keys via variáveis de ambiente:
+  ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY
+
+
+5. CAMADA DE VERIFICAÇÃO DAFNY (verifier_agent/dafny/)
+=======================================================
+
+5.1 DafnyError e DafnyOutputBase (_base.py)
+────────────────────────────────────────────
+Análogo a ErrorInfo e LeanOutputBase:
+
+  @dataclass
+  class DafnyError:
+      line: int
+      column: int
+      error_type: str      # "Error", "Warning", "Verification failed"
+      message: str
+      code_snippet: str    # Trecho do código Dafny com erro
+
+  class DafnyOutputBase(ABC):
+      def is_verified() → bool       # Sem erros de verificação
+      def num_errors() → int
+      def errors() → list[DafnyError]
+      def save(path)
+      @classmethod
+      def load_if_exists(path, code) → DafnyOutputBase | None
+
+5.2 DafnyVerifier (dafny.py)
+─────────────────────────────
+Análogo a lake.py. Executa o Dafny CLI como subprocesso:
+
+  def verify_program(workspace, code, max_attempts=3) → DafnyOutput:
+      # 1. Escreve código em workspace/Target.dfy
+      # 2. Executa: dafny verify workspace/Target.dfy --format json
+      # 3. Parseia saída JSON do Dafny
+      # 4. Retorna DafnyOutput com erros/sucesso
+
+  Saída JSON do Dafny (estruturada, mais fácil que Lean):
+    {
+      "outcome": "Correct" | "Errors" | "Timeout",
+      "diagnostics": [
+        {"line": N, "col": N, "message": "...", "severity": "Error"}
+      ]
+    }
+
+5.3 _engine.py (dispatcher)
+────────────────────────────
+Análogo a lean/_engine.py, mas mais simples (Dafny CLI único):
+
+  def verify_program(
+      workspace, code, max_attempts=3, *, method="dafny"
+  ) → DafnyOutputBase | None
+
+
+6. OBJETO DE CONTEXTO (verifier_agent/pipelines/_ctx.py)
+=========================================================
+
+VerificationContext — análogo a ProofContext:
+
+  @dataclass
+  class VerificationContext:
+      cfg: Config                   # Módulo de configuração
+      program: str                  # Assinatura do método + spec Dafny
+      log_dir: Path | str           # Diretório de saída
+      workspace: Path | str         # Diretório do workspace Dafny
+      runner: BaseRunner            # Instância do runner LLM
+      resume_from: Path | str | None
+      results: dict[str, Any]       # Cache de resultados
+      dafny_header: str             # Imports e declarações Dafny globais
+
+  Método auxiliar:
+      with_new_lemma(lemma_signature: str) → VerificationContext
+          # Cria contexto filho para provar um lema auxiliar
+
+
+7. PIPELINE DE VERIFICAÇÃO
+============================
+
+Função principal: verify_with_lemmas() em pipelines/whole_process.py
+Análoga a make_proof_with_lemmas() do Prover Agent.
+
+─────────────────────────────────────────────────────────────────────
+ESTÁGIO 1 — Raciocínio Informal sobre o Programa
+─────────────────────────────────────────────────────────────────────
+Função  : make_informal_analysis()         [analysis.py]
+Runner  : ClaudeApiRunner
+Modelo  : claude-opus-4-5
+Entrada : assinatura do método + pré/pós-condições
+Saída   : análise em linguagem natural:
+          - O que o algoritmo precisa fazer
+          - Quais invariantes de laço provavelmente são necessários
+          - Quais casos especiais considerar
+          - Esboço de prova informal
+Arquivo : analysis.txt
+
+Exemplo de output:
+  "Este método ordena um array in-place. O laço externo percorre posições
+   i=0..n-1; o invariante precisa capturar que arr[0..i] está ordenado e
+   que arr[0..i] é uma permutação do array original. Para o laço interno,
+   o invariante deve garantir que arr[j] é o mínimo de arr[j..n-1]..."
+
+─────────────────────────────────────────────────────────────────────
+ESTÁGIO 2 — Geração de Anotações Dafny
+─────────────────────────────────────────────────────────────────────
+Função  : make_initial_annotation()        [annotation.py]
+Runner  : OpenAIApiRunner
+Modelo  : gpt-4o
+Entrada : método + spec + análise informal
+Saída   : corpo do método Dafny com:
+          - Implementação do algoritmo
+          - Invariantes de laço (invariant ...)
+          - Assertions intermediárias (assert ...)
+          - Chamadas a lemas auxiliares se necessário
+Arquivo : Target.dfy
+
+Exemplo de output:
+  method BubbleSort(arr: array<int>)
+    requires arr != null
+    ensures forall i, j :: 0 <= i < j < arr.Length ==> arr[i] <= arr[j]
+    ensures multiset(arr[..]) == multiset(old(arr[..]))
+    modifies arr
+  {
+    var n := arr.Length;
+    var i := 0;
+    while i < n
+      invariant 0 <= i <= n
+      invariant forall p, q :: 0 <= p < q < i ==> arr[p] <= arr[q]
+      invariant multiset(arr[..]) == multiset(old(arr[..]))
+    {
+      ...
+    }
+  }
+
+─────────────────────────────────────────────────────────────────────
+ESTÁGIO 3 — Verificação com Dafny
+─────────────────────────────────────────────────────────────────────
+Função  : verify_program()                 [dafny/_engine.py]
+Processo: dafny verify Target.dfy --format json
+Se verificado: RETORNA implementação ✓
+Se falhou   : extrai DafnyErrors → próximo estágio
+Arquivo : Target.dfy.out
+
+─────────────────────────────────────────────────────────────────────
+ESTÁGIO 4 — Loop de Correção Guiado por Erros
+─────────────────────────────────────────────────────────────────────
+Função  : fix_annotation_loop()            [annotation.py]
+Runner  : OpenAIApiRunner
+Modelo  : gpt-4o
+Processo: Para cada tentativa (até max_fix_attempts):
+          - Formata erros do Dafny para o prompt
+          - Pede ao LLM para corrigir o erro específico
+          - Reverifica
+          - Se OK: retorna ✓
+Arquivo : fix_N.dfy (N = número da tentativa)
+
+Tipos de erros típicos do Dafny que o LLM resolve:
+  - "invariant not maintained by loop body" → invariante incompleto
+  - "postcondition might not hold" → pós-condição não provada
+  - "cannot establish termination" → falta decreases clause
+  - "assertion might not hold" → assertion intermediária falsa
+
+─────────────────────────────────────────────────────────────────────
+SE OS ESTÁGIOS 1–4 FALHAREM — Geração de Lemas/Invariantes Auxiliares
+─────────────────────────────────────────────────────────────────────
+
+ESTÁGIO 5 — Geração de Lemas Auxiliares
+─────────────────────────────────────────────────────────────────────
+Função  : generate_helper_lemmas()         [invariant_generation.py]
+Runner  : ClaudeApiRunner
+Modelo  : claude-opus-4-5
+Entrada : método + spec + histórico de erros
+Saída   : N declarações de lemas auxiliares em Dafny
+          - Propriedades matemáticas úteis (ex: comutatividade)
+          - Invariantes de estrutura de dados
+          - Fatos sobre permutações, ordenação, etc.
+Arquivo : lemmas.txt
+
+Análogo ao generate_lemmas() do Prover Agent.
+A diferença chave: lemas em Dafny são provados pelo próprio Dafny
+(via Z3), não precisam de tática manual como em Lean.
+
+Exemplo:
+  "Lema 1: Para qualquer array, se ele está ordenado até i e o elemento
+   em i é ≤ ao elemento em i+1, então está ordenado até i+1.
+   Lema 2: A operação de swap preserva o multiset do array."
+
+─────────────────────────────────────────────────────────────────────
+ESTÁGIO 5b — Formalização dos Lemas para Dafny (Opcional)
+─────────────────────────────────────────────────────────────────────
+Função  : formalize_lemmas()               [invariant_generation.py]
+Runner  : GeminiApiRunner (ou OpenAIApiRunner)
+Modelo  : gemini-2.0-flash
+Processo: Converte descrição em linguagem natural para declaração
+          Dafny formal com requires/ensures
+Arquivo : formal_lemmas.txt
+
+─────────────────────────────────────────────────────────────────────
+ESTÁGIO 6 — Prova Recursiva dos Lemas
+─────────────────────────────────────────────────────────────────────
+Função  : verify_with_lemmas() (recursivo, depth+1)
+Processo: Para cada lema gerado:
+          - Cria VerificationContext para o lema
+          - Executa pipeline completo (estágios 1–6)
+          - Salva em subdiretório lemmaX/
+          Coleta lemas verificados com sucesso
+Nota    : Analogia direta com a recursão de make_proof_with_lemmas()
+
+─────────────────────────────────────────────────────────────────────
+ESTÁGIO 7 — Integração dos Lemas na Prova Principal
+─────────────────────────────────────────────────────────────────────
+Função  : integrate_lemmas()               [integration.py]
+Runner  : OpenAIApiRunner
+Modelo  : gpt-4o
+Entrada : método principal + lemas verificados
+Processo: Gera implementação que chama os lemas auxiliares
+          Loop de correção se necessário
+Arquivo : Target_final.dfy
+
+─────────────────────────────────────────────────────────────────────
+SAÍDA FINAL: código Dafny verificado (is_verified() == True) ou None
+─────────────────────────────────────────────────────────────────────
+
+
+8. FORMATO DE ENTRADA DOS PROGRAMAS
+=====================================
+
+Cada entrada do benchmark é uma assinatura de método Dafny com spec,
+sem corpo:
+
+  method SelectionSort(arr: array<int>)
+    requires arr != null
+    ensures forall i, j :: 0 <= i < j < arr.Length ==> arr[i] <= arr[j]
+    ensures multiset(arr[..]) == multiset(old(arr[..]))
+    modifies arr
+  // TO VERIFY: provide a correct implementation
+
+O sistema precisa gerar o corpo do método (implementação + invariantes)
+que satisfaça a especificação.
+
+Alternativa mais avançada (escopo opcional):
+  Input: função Python arbitrária + descrição do que ela faz
+  Output: equivalente Dafny com spec + implementação verificada
+  (requer estágio extra de geração de spec)
+
+
+9. CONFIGURAÇÃO (configs/three_models.py)
+==========================================
+
+  # Profundidade de recursão para lemas auxiliares
+  max_depth = 1
+
+  # Backend de verificação
+  verifier = "dafny"
+
+  # Dafny header (imports, tipos auxiliares)
+  dafny_header = ""
+
+  # ESTÁGIO 1: Raciocínio informal (Claude)
+  informal_analysis = TaskConfig(
+      model = "claude-opus-4-5",
+      runner_type = "claude_api",
+      max_tokens = 4096,
+      extract_output_format = "text",
+      prompt = INFORMAL_ANALYSIS_PROMPT,    # Analisa semântica + invariantes
+      max_attempts = 3,
+  )
+
+  # ESTÁGIO 2: Geração de anotações Dafny (GPT-4o)
+  annotation = AnnotationConfig(
+      model = "gpt-4o",
+      runner_type = "openai_api",
+      max_tokens = 2048,
+      extract_output_format = "code",
+      num_selections = [32, 10],            # [profundidade 0, profundidade 1]
+      prompt = ANNOTATION_PROMPT,
+      max_attempts = 5,
+  )
+
+  # ESTÁGIO 4: Correção de erros (GPT-4o)
+  fix_annotation = FixConfig(
+      model = "gpt-4o",
+      runner_type = "openai_api",
+      max_tokens = 2048,
+      max_fix_attempts = [50, 15],          # [profundidade 0, profundidade 1]
+      prompt = FIX_ANNOTATION_PROMPT,       # Inclui {errors} no template
+  )
+
+  # ESTÁGIO 5: Geração de lemas (Claude)
+  lemma_generation = LemmaGenConfig(
+      model = "claude-opus-4-5",
+      runner_type = "claude_api",
+      num_lemmas = 3,
+      prompt = LEMMA_GENERATION_PROMPT,
+  )
+
+  # ESTÁGIO 5b: Formalização de lemas (Gemini)
+  formalization = TaskConfig(
+      model = "gemini-2.0-flash",
+      runner_type = "gemini_api",
+      extract_output_format = "code",
+      prompt = FORMALIZATION_PROMPT,
+  )
+
+  # ESTÁGIO 7: Integração (GPT-4o)
+  integration = AnnotationConfig(
+      model = "gpt-4o",
+      runner_type = "openai_api",
+      num_selections = [20, 5],
+      prompt = INTEGRATION_PROMPT,
+  )
+
+
+10. BENCHMARK E AVALIAÇÃO
+==========================
+
+10.1 Dataset Principal: DafnyBench
+────────────────────────────────────
+- Fonte: Microsoft Research / GitHub kAIto... (análogo ao MiniF2F)
+- Formato: métodos Dafny com spec, sem corpo
+- Tamanho: ~750 métodos verificados manualmente
+- Categorias: arrays, strings, estruturas de dados, algoritmos numéricos
+
+10.2 Métricas
+──────────────
+  Taxa de sucesso (pass@1):
+    Porcentagem de métodos verificados com sucesso na primeira tentativa
+
+  Taxa de sucesso (pass@k):
+    Porcentagem de métodos verificados em k tentativas
+
+  Budget de inferência:
+    Número médio de chamadas de API por método
+
+  Utilidade dos lemas:
+    Porcentagem de sucessos que usaram lemas auxiliares
+
+10.3 Estudos Comparativos (Ablations)
+───────────────────────────────────────
+Comparar as configurações:
+
+  A) Claude only (claude_only.py):
+     Todos os estágios com Claude
+     Baseline: single-LLM
+
+  B) GPT-4o only (gpt4o_only.py):
+     Todos os estágios com GPT-4o
+     Baseline: single-LLM
+
+  C) Gemini only (gemini_only.py):
+     Todos os estágios com Gemini
+     Baseline: single-LLM
+
+  D) Três modelos sem lemas (three_models_no_lemmas.py):
+     max_depth=0, skip_lemma_generation=True
+     Isola o ganho da estratégia de lemas
+
+  E) Três modelos com lemas — SISTEMA COMPLETO (three_models.py):
+     Configuração completa
+
+Hipótese: E > D > (A | B | C) em taxa de sucesso
+          E usa menos budget que A,B,C para o mesmo nível de sucesso
+
+
+11. FLUXO DE DADOS COMPLETO
+=============================
+
+benchmark/dafnybench/*.dfy
+  │
+  ▼
+dispatch_benchmark.py
+  ├─ Carrega métodos do benchmark
+  ├─ Parseia argumentos CLI
+  └─ Para cada método (paralelo via ProcessPoolExecutor):
+       │
+       ▼
+     worker()
+       ├─ Instancia VerificationContext
+       ├─ Cria UnifiedRunner com chaves de API
+       └─ Chama verify_with_lemmas(ctx, log_session)
+            │
+            ├─[Tentativa direta]──────────────────────────────────────────────┐
+            │  make_informal_analysis()                                        │
+            │    └─ Claude via Anthropic API → analysis.txt                   │
+            │  make_initial_annotation() [32 tentativas]                      │
+            │    └─ GPT-4o via OpenAI API → Target.dfy → dafny verify        │
+            │    └─ Se verificado: RETORNA código ✓                           │
+            │  fix_annotation_loop() [50 tentativas]                          │
+            │    └─ GPT-4o + erros Dafny → Target_fix_N.dfy → dafny verify   │
+            │    └─ Se verificado: RETORNA código ✓                           │
+            │                                                                  │
+            ├─[Se falhou]─────────────────────────────────────────────────────┤
+            │  generate_helper_lemmas()                                        │
+            │    └─ Claude → 3 lemas em linguagem natural → lemmas.txt        │
+            │  formalize_lemmas()                                              │
+            │    └─ Gemini → declarações Dafny formais → formal_lemmas.txt    │
+            │                                                                  │
+            │  Para cada lema (recursivo, depth=1):                           │
+            │    verify_with_lemmas(lema, depth=1)                            │
+            │      └─ [mesmo pipeline, 10 tentativas, 15 fixes]               │
+            │      └─ Salva em lemmaX/                                        │
+            │                                                                  │
+            │  integrate_lemmas() [20 tentativas + fixes]                     │
+            │    └─ GPT-4o + lemas verificados → Target_final.dfy            │
+            │    └─ dafny verify → Se verificado: RETORNA ✓                  │
+            │                                                                  │
+            └─[Se tudo falhou]: RETORNA None ✗
+                 │
+                 ▼
+               Resultados em runs/<run>/method_N/
+                 analysis.txt          Raciocínio informal (Claude)
+                 Target.dfy            Tentativas de código Dafny
+                 Target.dfy.out        Saída do verificador Dafny
+                 lemmas.txt            Lemas gerados
+                 formal_lemmas.txt     Lemas formalizados
+                 lemmaX/               Subdiretório por lema
+                   Target.dfy
+                   ...
+                 logs.txt              Todo stdout/stderr
+
+
+12. ESTRUTURA DOS PROMPTS
+==========================
+
+Os prompts são a parte mais crítica do sistema. Devem ser adaptados
+do Prover Agent para o contexto de software/Dafny:
+
+INFORMAL_ANALYSIS_PROMPT:
+  Você é um especialista em verificação formal de software.
+  Analise o seguinte método Dafny e sua especificação:
+
+  {program}
+
+  Explique em linguagem natural:
+  1. O que o algoritmo deve fazer
+  2. Qual é a estratégia de implementação mais simples
+  3. Quais invariantes de laço serão necessários e por quê
+  4. Que casos especiais ou propriedades matemáticas são relevantes
+
+ANNOTATION_PROMPT:
+  {informal_analysis}
+
+  Com base na análise acima, implemente o seguinte método Dafny
+  com invariantes de laço corretos:
+
+  {program}
+
+  Retorne apenas o código Dafny completo em bloco ```dafny...```.
+
+FIX_ANNOTATION_PROMPT:
+  O seguinte código Dafny falhou na verificação:
+
+  {current_code}
+
+  Erros do Dafny:
+  {errors}
+
+  Corrija especificamente os erros indicados. Retorne o código
+  corrigido em bloco ```dafny...```.
+
+LEMMA_GENERATION_PROMPT:
+  O seguinte método Dafny não pôde ser verificado diretamente:
+
+  {program}
+
+  Histórico de tentativas e erros:
+  {error_history}
+
+  Sugira {num_lemmas} lemas auxiliares que poderiam ajudar na
+  verificação. Para cada lema, descreva:
+  - O que o lema afirma
+  - Por que ele seria útil para provar o método principal
+
+FORMALIZATION_PROMPT:
+  Formalize o seguinte lema em Dafny com requires/ensures:
+
+  {lemma_description}
+
+  Contexto (tipos relevantes):
+  {program_header}
+
+  Retorne a declaração Dafny do lema em ```dafny...```.
+
+
+13. DEPENDÊNCIAS DO PROJETO
+=============================
+
+pyproject.toml:
+
+  [project]
+  name = "verifier-agent"
+  requires-python = ">=3.10"
+  dependencies = [
+      "anthropic",             # Claude API
+      "openai",                # GPT-4o API
+      "google-generativeai",   # Gemini API
+  ]
+
+  [project.optional-dependencies]
+  data = ["datasets", "requests"]
+  dev  = ["ruff", "mypy"]
+
+Requisitos de sistema:
+  - Dafny CLI instalado (dafny verify disponível no PATH)
+  - Chaves de API: ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY
+  - Python 3.10+
+  - Sem necessidade de GPU (toda inferência via API)
+
+
+14. DIFERENÇAS CHAVE EM RELAÇÃO AO PROVER AGENT
+=================================================
+
+  ┌─────────────────────────┬───────────────────────────┬─────────────────────────────┐
+  │ Aspecto                 │ Prover Agent (original)   │ Este TCC (extensão)         │
+  ├─────────────────────────┼───────────────────────────┼─────────────────────────────┤
+  │ Domínio                 │ Matemática formal         │ Verificação de software     │
+  │ Assistente formal       │ Lean 4                    │ Dafny                       │
+  │ Verificador             │ lake build (Lake)         │ dafny verify (CLI)          │
+  │ Feedback de erros       │ Diagnósticos Lean (texto) │ Diagnósticos Dafny (JSON)   │
+  │ Modelo de raciocínio    │ DeepSeek-R1 (local)       │ Claude via API              │
+  │ Modelo formal           │ Goedel-Prover (local)     │ GPT-4o via API              │
+  │ Modelo formalização     │ Goedel-Formalizer (local) │ Gemini via API              │
+  │ Infraestrutura          │ 8x A100 GPUs + vLLM       │ Apenas chaves de API        │
+  │ "Lemas"                 │ Teoremas auxiliares       │ Lemas + invariantes Dafny   │
+  │ Entrada                 │ Enunciado de teorema      │ Assinatura de método + spec │
+  │ Saída                   │ Tática/prova Lean         │ Implementação + invariantes │
+  │ Recursão                │ max_depth=1               │ max_depth=1                 │
+  │ Benchmark               │ MiniF2F (244 teoremas)    │ DafnyBench (~750 métodos)   │
+  └─────────────────────────┴───────────────────────────┴─────────────────────────────┘
+
+  Vantagem arquitetural desta extensão:
+  - Dafny usa Z3 (SMT solver) → verificação mais automática que Lean
+  - Erros em JSON estruturado → parsing mais robusto
+  - Sem necessidade de GPU → mais acessível e reproduzível
+  - APIs comerciais → modelos mais poderosos e atualizados
+
+
+15. CRONOGRAMA SUGERIDO DE DESENVOLVIMENTO
+============================================
+
+Fase 1 — Infraestrutura:
+  - Adaptar BaseRunner para suportar ClaudeApiRunner e GeminiApiRunner
+  - Implementar DafnyVerifier (subprocess + parsing JSON)
+  - Adaptar ProofContext → VerificationContext
+  - Montar VerificationContext básico rodando ponta a ponta
+
+Fase 2 — Pipeline core:
+  - Implementar estágios 1–4 (análise + geração + verificação + correção)
+  - Criar prompts iniciais para Dafny
+  - Testar em 10–20 problemas simples do DafnyBench
+
+Fase 3 — Lemas e recursão:
+  - Implementar estágios 5–7 (geração de lemas + recursão + integração)
+  - Adaptar whole_process.py → verify_with_lemmas()
+  - Testar em problemas mais difíceis
+
+Fase 4 — Avaliação:
+  - Executar benchmark completo (DafnyBench)
+  - Executar ablations (A, B, C, D, E)
+  - Análise de resultados e cases de estudo
+
+Fase 5 — Escrita:
+  - Documentar arquitetura e resultados
+  - Comparar com baseline (single-model) e Prover Agent
+
+================================================================================
